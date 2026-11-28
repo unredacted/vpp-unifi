@@ -75,8 +75,10 @@ Release assets:
 
 A release only appears after CI has verified the packages in a clean
 container of the target distro: glibc symbol floor within the pin's
-`glibc_floor`, no unresolved shared libraries, and the Octeon driver
-present in the installed tree. Publication ordering guarantees this —
+`glibc_floor`, no unresolved shared libraries, the Octeon driver
+present in the installed tree, and no maintainer script in any package
+that touches PCI driver bindings (install trap 5). Publication ordering
+guarantees this —
 the publish job runs after verification, never alongside it.
 
 Historical note: builds up to 2026-08 were published on
@@ -123,7 +125,7 @@ releases published before that rename (`vpp-v26.06-8a556fbe1-octeon9-*`,
 The bytes are the same; only the names differ.
 
 Five traps, every one of which has cost real time on a router —
-the fifth cost a factory reset:
+the third cost a factory reset, the fifth a forwarding outage:
 
 ```sh
 # 1. Mask the service BEFORE install: the deb's postinst starts VPP.
@@ -144,9 +146,9 @@ cd "$tag" && VPP_INSTALL_SKIP_SYSCTL=1 apt-get install -y ./*.deb
 #    reserved ~all RAM into 512 MB hugepages before userspace could
 #    configure an interface; recovery required Recovery Mode + a
 #    factory reset. Releases built here after 2026-08-21 remove the
-#    file from the vpp .deb at packaging (the repo's one deviation
-#    from upstream — recorded in manifest.json and the release
-#    notes), so for them the rm is a no-op and the check is the
+#    file from the vpp .deb at packaging (the first of the repo's
+#    two packaging deviations — recorded in manifest.json and the
+#    release notes), so for them the rm is a no-op and the check is the
 #    point. For any artifact downloaded earlier, this step is what
 #    prevents the brick. Either way: not done until it prints clean.
 rm -f /etc/sysctl.d/80-vpp.conf
@@ -156,8 +158,24 @@ ls /etc/sysctl.d/ | grep -i vpp && echo "STILL PRESENT — do not reboot" \
 # 4. /tmp is noexec on UniFi OS — stage anything executable under
 #    /root, not /tmp.
 
-# 5. Package REMOVAL unbinds VFs from vfio-pci: re-bind after every
-#    purge/upgrade before expecting VPP to attach the device.
+# 5. Stop VPP's user (e.g. PacketFrame) BEFORE installing, upgrading
+#    or removing the packages, and start it again after. Upstream's
+#    vpp postrm unbinds EVERY device bound to vfio-pci, igb_uio or
+#    uio_pci_generic and rescans PCI, and dpkg runs the INSTALLED
+#    package's postrm on upgrade as well as on remove and purge. An
+#    upgrade with VPP running pulled its VFs out from under it while
+#    the NIC's flow-steering rules still sent traffic into them: a
+#    blackhole until the supervisor tore down. Releases built here
+#    from this change on ship no postrm (the second packaging
+#    deviation), so they never unbind or rebind anything; device
+#    binding is the consumer's job (PacketFrame binds the VFs at
+#    attach and returns them at teardown). Because an upgrade runs
+#    the OLD package's postrm, that protects upgrades FROM such a
+#    release onward; upgrading from any earlier release still
+#    unbinds. Stopping first is required either way: upstream's
+#    preinst also stops any running /usr/bin/vpp
+#    (`start-stop-daemon --stop --exec /usr/bin/vpp`), so no build
+#    can be installed under a forwarding VPP.
 ```
 
 Operational guidance for running VPP under PacketFrame's supervision
@@ -222,8 +240,13 @@ The build scripts and configuration in this repo are
 GPL-3.0-or-later (see [LICENSE](LICENSE)). The **published artifacts
 are built from unmodified upstream VPP source**, licensed Apache-2.0
 by the fd.io project; this repo adds no code to them and applies no
-patches. There is exactly ONE packaging deviation, made after it
-bricked a router: `etc/sysctl.d/80-vpp.conf` is removed from the
-`vpp` .deb (see install trap 3 above; recorded in each release's
-`manifest.json`). Anything beyond that single removal would be a
-fork, and this repo refuses to become one.
+patches. There are exactly TWO packaging deviations, both removals
+from the `vpp` .deb, each made after it took a router down:
+`etc/sysctl.d/80-vpp.conf` is removed (it bricked a router; install
+trap 3 above), and the `postrm` is removed (it unbinds every
+user-mode PCI device on upgrade, remove and purge, and blackholed a
+router's traffic; install trap 5). Both are recorded in each
+release's `manifest.json` and release notes. The upstream source is
+still built verbatim; anything beyond removing package content that
+harms the gateway would be a fork, and this repo refuses to become
+one.

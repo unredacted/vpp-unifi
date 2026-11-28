@@ -554,8 +554,9 @@ jobs:
           done
           ls -la /out/debs
 
-      # The ONE packaging deviation from upstream (recorded in the
-      # manifest and release notes; the source is still unmodified).
+      # The first of the TWO packaging deviations from upstream, both
+      # removals (recorded in the manifest and release notes; the source
+      # is still unmodified). The second is the next step.
       #
       # upstream's vpp .deb ships /etc/sysctl.d/80-vpp.conf with
       # vm.nr_hugepages=1024, written for 2 MB pages. The install-time
@@ -597,6 +598,62 @@ jobs:
             echo "::error::80-vpp.conf still present after defusing"; exit 1
           fi
           echo "defused: $vpp_deb ships no boot-time hugepage sysctl"
+
+      # The second packaging deviation: the vpp .deb ships no postrm.
+      #
+      # Upstream's postrm (src/pkg/debian/vpp.postrm, unchanged since
+      # 2019) is, in full, a loop that unbinds EVERY device bound to
+      # vfio-pci, igb_uio or uio_pci_generic on the host and then
+      # rescans the PCI bus. It has no #DEBHELPER# section and never
+      # looks at its arguments, so it runs on remove and purge and also
+      # on every upgrade: dpkg runs the installed package's postrm
+      # (`postrm upgrade <new-version>`) right after unpacking the new
+      # one. On a gateway where the consumer (PacketFrame's vpp-offload)
+      # binds the NIC's VFs to vfio-pci itself, upgrading the package
+      # pulled the VFs out from under a running VPP while NIC
+      # flow-steering rules still sent traffic into them: a blackhole
+      # until the supervisor tore down. Device binding belongs to the
+      # consumer, which knows whether steering still targets a VF
+      # (unbinding under live DMA is memory corruption). A package
+      # script knows neither, so it does none of it, on any path:
+      # remove and purge included, since prerm only stops vpp.service,
+      # not a VPP the consumer runs, and the loop takes every vfio-pci
+      # device on the host, VPP's or not.
+      #
+      # Deleting the file drops only that loop: nothing else is in it.
+      # Its sha256 is pinned so that if upstream ever changes the
+      # script, this step fails and someone reads the new one, rather
+      # than silently deleting whatever upstream added. If upstream
+      # stops shipping a postrm, it fails too, and gets removed.
+      #
+      # This protects upgrades FROM a build carrying this step onward:
+      # an upgrade runs the OLD package's postrm, so leaving a build
+      # without this step still unbinds (README, install trap 5).
+      - name: Remove the PCI driver unbinding (postrm) from the vpp .deb
+        run: |
+          set -euo pipefail
+          vpp_deb=$(find /out/debs -maxdepth 1 -name 'vpp_*.deb')
+          [ -n "$vpp_deb" ] || { echo "::error::vpp_*.deb not found to strip its postrm"; exit 1; }
+          rm -rf /tmp/nounbind
+          dpkg-deb -R "$vpp_deb" /tmp/nounbind
+          postrm=/tmp/nounbind/DEBIAN/postrm
+          [ -f "$postrm" ] || { echo "::error::upstream's vpp .deb ships no postrm any more: remove this step"; exit 1; }
+          # sha256 of upstream's src/pkg/debian/vpp.postrm as packaged
+          # (debhelper copies it verbatim: it has no #DEBHELPER# token).
+          want=54dfdc3c71d603f36947f409b25dbe7890a3f043afa76bfb0b6d81753ad9aa8c
+          got=$(sha256sum "$postrm" | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "::error::the vpp postrm is not the script this step was written for (sha256 $got): read it and update this step"
+            cat "$postrm"
+            exit 1
+          fi
+          rm "$postrm"
+          dpkg-deb -b --root-owner-group /tmp/nounbind "$vpp_deb"
+          # No `grep -q` under pipefail: see the note in verify-package.
+          if dpkg-deb --ctrl-tarfile "$vpp_deb" | tar -t | grep -E '(^|/)postrm$' >/dev/null; then
+            echo "::error::postrm still present in $vpp_deb after stripping"; exit 1
+          fi
+          echo "stripped: $vpp_deb ships no postrm, so dpkg unbinds no PCI driver on upgrade, remove or purge"
 
       # Fast smoke test on the staging tree so an obviously broken
       # build fails before we spend time packaging. It is NOT the
@@ -809,7 +866,7 @@ jobs:
             '{vpp_ref:$ref, vpp_branch:$branch, vpp_commit:$commit, platform:$platform, gateway:$gateway,
               distro:$distro, arch:$arch, octeon_pmd:$pmd,
               patches:"none (upstream verbatim)",
-              packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach",
+              packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer",
               built_by:$built_by, workflow_run:$run}' > manifest.json
           # Flat names: `gh release create` uploads these as flat
           # assets, so a `debs/` prefix would make `sha256sum -c`
@@ -876,6 +933,46 @@ jobs:
         with:
           name: ${{ matrix.tag }}
           path: /pkg
+
+      # The regression guard for the postrm removal in `build`, and wider
+      # than it: no maintainer script in ANY published package may touch
+      # PCI driver bindings. Installing, upgrading or removing VPP must
+      # never unbind, rebind or rescan a device: the consumer binds the
+      # NIC's VFs and steers traffic into them, and upstream's vpp postrm
+      # pulling them from under a running VPP blackholed a gateway. This
+      # reads the control archives dpkg would run, so it catches the
+      # removal step regressing, upstream adding such code to another
+      # script or package, and debhelper inserting it.
+      - name: No maintainer script touches PCI driver bindings
+        run: |
+          set -euo pipefail
+          # sysfs PCI paths, the driver-control files under them, and
+          # DPDK's binding tool. A match in a comment fails too: the
+          # safe direction.
+          needle='/sys/bus/pci|/sys/devices/pci|\b(unbind|bind|drivers_probe|driver_override|new_id|remove_id|rescan)\b|devbind'
+          # The needle must catch the script it exists for, or a typo in
+          # it would pass everything.
+          printf '%s\n' 'echo ${f##*/} > ${d}/unbind' 'echo 1 > /sys/bus/pci/rescan' \
+            | grep -E "$needle" >/dev/null \
+            || { echo "::error::the PCI-binding needle no longer matches upstream's unbinding postrm"; exit 1; }
+          mapfile -t debs < <(find /pkg -name '*.deb' | sort)
+          [ "${#debs[@]}" -gt 0 ] || { echo "::error::no .deb in the artifact"; exit 1; }
+          bad=0
+          for deb in "${debs[@]}"; do
+            ctl=$(mktemp -d)
+            dpkg-deb -e "$deb" "$ctl"
+            for s in preinst postinst prerm postrm config; do
+              [ -f "$ctl/$s" ] || continue
+              if hits=$(grep -nE "$needle" "$ctl/$s"); then
+                echo "::error::$(basename "$deb"): $s touches PCI driver bindings"
+                printf '%s\n' "$hits"
+                bad=1
+              fi
+            done
+            rm -rf "$ctl"
+          done
+          [ "$bad" -eq 0 ] || exit 1
+          echo "no maintainer script in ${#debs[@]} packages touches PCI driver bindings"
 
       - name: Install the built packages
         run: |
@@ -1176,9 +1273,14 @@ jobs:
             "" \
             "Variant: \`${{ matrix.platform }}\` · Octeon PMD: \`$pmd\` · No patches applied." \
             "" \
-            "**One packaging deviation** (the only one): \`etc/sysctl.d/80-vpp.conf\` is removed from the \`vpp\` .deb. Applied at every boot, its \`vm.nr_hugepages=1024\` (written for 2 MB pages) is a 512 GiB hugepage request on 64K-page UniFi kernels — it bricked a 64 GB EFG on 2026-08-21. Hugepage sizing belongs to the consumer at attach; see the README's install section." \
+            "**Two packaging deviations** (the only ones, both removals from the \`vpp\` .deb):" \
             "" \
-            "Verified in CI before publication: glibc symbol floor ≤ ${{ matrix.glibc_floor }}, no unresolved shared libraries, Octeon driver present, and the .debs install cleanly into a stock ${{ matrix.distro }}. Against unredacted/packetframe@${{ needs.resolve.outputs.packetframe_sha }} (${{ inputs.packetframe-ref || 'main' }}): its VPP sampler plugin builds and passes its live-VPP smoke test in this VPP, its binary-API bindings regenerate unchanged from this VPP's API bundle, and its vpp-offload parsers read this VPP's CLI output as programmed." \
+            "- \`etc/sysctl.d/80-vpp.conf\` is removed. Applied at every boot, its \`vm.nr_hugepages=1024\` (written for 2 MB pages) is a 512 GiB hugepage request on 64K-page UniFi kernels — it bricked a 64 GB EFG on 2026-08-21. Hugepage sizing belongs to the consumer at attach." \
+            "- The \`postrm\` is removed. Upstream's unbinds every device bound to vfio-pci, igb_uio or uio_pci_generic and rescans PCI, on remove, purge and every upgrade; an upgrade pulled the VFs out from under a running VPP. Device binding belongs to the consumer. An upgrade runs the installed package's postrm, so upgrading from a build that still has one still unbinds: stop VPP's user first." \
+            "" \
+            "See the README's install section." \
+            "" \
+            "Verified in CI before publication: glibc symbol floor ≤ ${{ matrix.glibc_floor }}, no unresolved shared libraries, Octeon driver present, no maintainer script that touches PCI driver bindings, and the .debs install cleanly into a stock ${{ matrix.distro }}. Against unredacted/packetframe@${{ needs.resolve.outputs.packetframe_sha }} (${{ inputs.packetframe-ref || 'main' }}): its VPP sampler plugin builds and passes its live-VPP smoke test in this VPP, its binary-API bindings regenerate unchanged from this VPP's API bundle, and its vpp-offload parsers read this VPP's CLI output as programmed." \
             "" \
             "\`vpp-api-json.tar.gz\` is the API-definition bundle for binary-API codegen (consumed by unredacted/packetframe's vpp-offload module); it is published separately so codegen does not download the .debs." \
             "" \
