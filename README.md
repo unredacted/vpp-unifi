@@ -77,9 +77,9 @@ A release only appears after CI has verified the packages in a clean
 container of the target distro: glibc symbol floor within the pin's
 `glibc_floor`, no unresolved shared libraries, the Octeon driver
 present in the installed tree, and no maintainer script in any package
-that touches PCI driver bindings (install trap 5). Publication ordering
-guarantees this —
-the publish job runs after verification, never alongside it.
+that touches PCI driver bindings or stops a running VPP (install trap
+5). Publication ordering guarantees this — the publish job runs after
+verification, never alongside it.
 
 Historical note: builds up to 2026-08 were published on
 unredacted/packetframe (tags `vpp-v26.06-octeon9-bullseye-arm64`,
@@ -147,7 +147,7 @@ cd "$tag" && VPP_INSTALL_SKIP_SYSCTL=1 apt-get install -y ./*.deb
 #    configure an interface; recovery required Recovery Mode + a
 #    factory reset. Releases built here after 2026-08-21 remove the
 #    file from the vpp .deb at packaging (the first of the repo's
-#    two packaging deviations — recorded in manifest.json and the
+#    three packaging deviations — recorded in manifest.json and the
 #    release notes), so for them the rm is a no-op and the check is the
 #    point. For any artifact downloaded earlier, this step is what
 #    prevents the brick. Either way: not done until it prints clean.
@@ -158,25 +158,93 @@ ls /etc/sysctl.d/ | grep -i vpp && echo "STILL PRESENT — do not reboot" \
 # 4. /tmp is noexec on UniFi OS — stage anything executable under
 #    /root, not /tmp.
 
-# 5. Stop VPP's user (e.g. PacketFrame) BEFORE installing, upgrading
-#    or removing the packages, and start it again after. Upstream's
-#    vpp postrm unbinds EVERY device bound to vfio-pci, igb_uio or
-#    uio_pci_generic and rescans PCI, and dpkg runs the INSTALLED
-#    package's postrm on upgrade as well as on remove and purge. An
-#    upgrade with VPP running pulled its VFs out from under it while
-#    the NIC's flow-steering rules still sent traffic into them: a
-#    blackhole until the supervisor tore down. Releases built here
-#    from this change on ship no postrm (the second packaging
-#    deviation), so they never unbind or rebind anything; device
-#    binding is the consumer's job (PacketFrame binds the VFs at
-#    attach and returns them at teardown). Because an upgrade runs
-#    the OLD package's postrm, that protects upgrades FROM such a
-#    release onward; upgrading from any earlier release still
-#    unbinds. Stopping first is required either way: upstream's
-#    preinst also stops any running /usr/bin/vpp
-#    (`start-stop-daemon --stop --exec /usr/bin/vpp`), so no build
-#    can be installed under a forwarding VPP.
+# 5. Upgrading from a release published before 2026-11-28 (every
+#    release so far): stop VPP's user (e.g. PacketFrame) FIRST, then
+#    install, then start it again. Those packages' postrm unbinds
+#    every device bound to vfio-pci, igb_uio or uio_pci_generic, and
+#    dpkg runs the INSTALLED package's postrm on upgrade: with VPP
+#    running, that pulled its VFs out from under it while the NIC's
+#    flow-steering rules still sent traffic into them, a blackhole
+#    until the supervisor tore down. Their preinst also stops any
+#    running VPP. Releases built with this repo's postrm and preinst
+#    removals do neither, so once one is installed, the next can be
+#    installed while the old VPP keeps forwarding. See "Upgrading
+#    while VPP runs" below.
 ```
+
+### Upgrading while VPP runs
+
+Upstream's `vpp` package does two things on install, upgrade and
+removal that a VPP run by a consumer (PacketFrame's vpp-offload, not
+`vpp.service`) does not survive:
+
+- its `preinst` runs `start-stop-daemon --stop --exec /usr/bin/vpp`,
+  which stops every running VPP, whoever started it. dpkg runs the
+  NEW package's preinst, on every install and upgrade;
+- its `postrm` unbinds every device bound to vfio-pci, igb_uio or
+  uio_pci_generic and rescans PCI. dpkg runs the OLD (installed)
+  package's postrm, on upgrade as well as on remove and purge.
+
+Releases built here with the second and third packaging deviations
+drop both; their preinst still creates the `vpp` group, and their
+`manifest.json` `packaging` note names both removals. Every release
+published before 2026-11-28 has neither. Device binding is the
+consumer's job: PacketFrame binds the VFs at attach and returns them
+at teardown.
+
+What an install does to a running VPP depends on both ends. Check the
+installed package with `test -e /var/lib/dpkg/info/vpp.postrm`: the
+file exists for an unfixed one. Check the one being installed with
+`dpkg-deb -I vpp_*.deb preinst | grep start-stop-daemon`: it prints
+for an unfixed one.
+
+| Installed now | Installing | Running VPP |
+|---|---|---|
+| any | unfixed (a rollback included) | stopped by the new package's preinst |
+| unfixed | fixed | keeps running, but the old postrm unbinds its VFs: stop its user first |
+| fixed | fixed | keeps running and forwarding |
+
+The last row is the staged upgrade: install, then restart VPP through
+its user when ready. Until then the running process stays the old
+VPP. dpkg never writes into an installed file: it unpacks each one
+beside the old as `<name>.dpkg-new` and `rename(2)`s it into place, so
+the running process keeps its already-mapped binary, libraries and
+plugins (the old inodes live on until it exits). VPP loads no code
+from disk after startup. This was checked in v26.10's source (at the
+pinned commit), covering every `dlopen()` in VPP's tree that runs
+inside the vpp process:
+
+- **Plugins** (`vpp-plugin-*`) load in `vlib_plugin_early_init()`,
+  called once from `vlib_unix_main()` before the init functions
+  (`src/vlib/unix/main.c`). It is the only caller of
+  `vlib_load_new_plugins()`, and the only plugin CLI is `show plugins`
+  (`src/vlib/unix/plugin.c`).
+- **Device drivers** (`vpp-drivers`, the native octeon driver among
+  them) load in `vnet_dev_load_drivers()`, called from the
+  `vnet_dev_main_init` init function (`src/vnet/dev/dev.c`).
+- **Crypto engines** (`vpp-crypto-engines`) load in
+  `vnet_crypto_load_engines()`, called once from a
+  `VLIB_MAIN_LOOP_ENTER_FUNCTION` (`src/vnet/crypto/crypto.c`).
+- **The built-in API test plugins** load in `vat_builtin_main_init()`,
+  called once when the API process starts
+  (`src/vlibmemory/memclnt_api.c`, `src/vpp/api/plugin.c`).
+
+The other `dlopen()` calls are in separate programs (`src/vat`,
+`src/vat2`) and the VCL preload library (`src/vcl`). DPDK is linked
+statically into `dpdk_plugin.so`.
+
+Two consequences:
+
+- From the install on, any start of VPP runs the new version. That
+  includes a crash restart by the supervisor. A consumer's plugins
+  and API bindings must match the new version before it is installed
+  (see the sampler-plugin note above).
+- `vppctl` from the new package talks to the old VPP until the
+  restart. The CLI goes over a socket, so this works.
+
+`vpp.service` is still stopped on remove (prerm) and restarted on
+upgrade (postinst), as upstream does it. That reaches only a VPP the
+unit started, and under a consumer the unit stays masked (trap 1).
 
 Operational guidance for running VPP under PacketFrame's supervision
 (steering, failover, health) lives in packetframe's
@@ -240,13 +308,15 @@ The build scripts and configuration in this repo are
 GPL-3.0-or-later (see [LICENSE](LICENSE)). The **published artifacts
 are built from unmodified upstream VPP source**, licensed Apache-2.0
 by the fd.io project; this repo adds no code to them and applies no
-patches. There are exactly TWO packaging deviations, both removals
+patches. There are exactly THREE packaging deviations, all removals
 from the `vpp` .deb, each made after it took a router down:
 `etc/sysctl.d/80-vpp.conf` is removed (it bricked a router; install
-trap 3 above), and the `postrm` is removed (it unbinds every
-user-mode PCI device on upgrade, remove and purge, and blackholed a
-router's traffic; install trap 5). Both are recorded in each
-release's `manifest.json` and release notes. The upstream source is
+trap 3 above); the `postrm` is removed (it unbinds every user-mode PCI
+device on upgrade, remove and purge, and blackholed a router's
+traffic); and the `preinst`'s `start-stop-daemon --stop --exec
+/usr/bin/vpp` line is removed (it stopped any running VPP on every
+install and upgrade). See "Upgrading while VPP runs" above. All three
+are recorded in each release's `manifest.json` and release notes. The upstream source is
 still built verbatim; anything beyond removing package content that
 harms the gateway would be a fork, and this repo refuses to become
 one.

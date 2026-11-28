@@ -554,9 +554,9 @@ jobs:
           done
           ls -la /out/debs
 
-      # The first of the TWO packaging deviations from upstream, both
+      # The first of the THREE packaging deviations from upstream, all
       # removals (recorded in the manifest and release notes; the source
-      # is still unmodified). The second is the next step.
+      # is still unmodified). The other two are the next two steps.
       #
       # upstream's vpp .deb ships /etc/sysctl.d/80-vpp.conf with
       # vm.nr_hugepages=1024, written for 2 MB pages. The install-time
@@ -654,6 +654,64 @@ jobs:
             echo "::error::postrm still present in $vpp_deb after stripping"; exit 1
           fi
           echo "stripped: $vpp_deb ships no postrm, so dpkg unbinds no PCI driver on upgrade, remove or purge"
+
+      # The third packaging deviation: the vpp .deb's preinst no longer
+      # stops a running VPP.
+      #
+      # Upstream's preinst (src/pkg/debian/vpp.preinst) does two things:
+      # creates the vpp group, which stays, and runs
+      # `start-stop-daemon --stop --exec /usr/bin/vpp || true`, which
+      # SIGTERMs every process running /usr/bin/vpp, whoever started it,
+      # on every install and upgrade. dpkg runs the NEW package's
+      # preinst, so installing any build stopped the VPP forwarding
+      # traffic, including one a consumer (PacketFrame's vpp-offload)
+      # runs outside vpp.service with NIC flow-steering pointed at it.
+      # Without the line, a new VPP can be installed while the old one
+      # keeps forwarding: the running process keeps the binary and
+      # plugins it loaded at start (dpkg renames new files over old
+      # ones; VPP dlopens plugins, drivers and crypto engines only at
+      # startup), and the operator restarts it on their own schedule.
+      #
+      # Stopping VPP through its unit is untouched and still fine:
+      # prerm stops vpp.service on remove and postinst restarts it on
+      # upgrade, which only ever reaches a VPP the unit started.
+      #
+      # Both the script and the result are pinned by sha256: an upstream
+      # change fails here and someone reads the new script, and the edit
+      # can only ever produce upstream's script minus that one line.
+      - name: Remove the stop of a running VPP from the vpp .deb's preinst
+        run: |
+          set -euo pipefail
+          vpp_deb=$(find /out/debs -maxdepth 1 -name 'vpp_*.deb')
+          [ -n "$vpp_deb" ] || { echo "::error::vpp_*.deb not found to edit its preinst"; exit 1; }
+          rm -rf /tmp/nostop
+          dpkg-deb -R "$vpp_deb" /tmp/nostop
+          preinst=/tmp/nostop/DEBIAN/preinst
+          [ -f "$preinst" ] || { echo "::error::upstream's vpp .deb ships no preinst any more: remove this step"; exit 1; }
+          # sha256 of upstream's src/pkg/debian/vpp.preinst as packaged
+          # (verbatim: it has no #DEBHELPER# token).
+          want=7810c66a03c0158c655b9b7a7bc8ecadd0bbcec65156c4fa23f4eb16bef7ff9f
+          got=$(sha256sum "$preinst" | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "::error::the vpp preinst is not the script this step was written for (sha256 $got): read it and update this step"
+            cat "$preinst"
+            exit 1
+          fi
+          sed -i '\#^start-stop-daemon --stop --exec /usr/bin/vpp || true$#d' "$preinst"
+          # Upstream's script with exactly that line gone: the shebang,
+          # the comment and `groupadd -f -r vpp`.
+          want=2e678eafae03168fbec46cc7174a3ce61abc18aa2a887be72055658518e69f24
+          got=$(sha256sum "$preinst" | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "::error::editing the vpp preinst did not produce the expected script (sha256 $got)"
+            cat "$preinst"
+            exit 1
+          fi
+          [ -x "$preinst" ] || { echo "::error::the edited preinst lost its execute bit"; exit 1; }
+          dpkg-deb -b --root-owner-group /tmp/nostop "$vpp_deb"
+          echo "--- preinst now shipped in $vpp_deb:"
+          dpkg-deb -I "$vpp_deb" preinst
+          echo "edited: $vpp_deb's preinst creates the vpp group and stops no running VPP"
 
       # Fast smoke test on the staging tree so an obviously broken
       # build fails before we spend time packaging. It is NOT the
@@ -866,7 +924,7 @@ jobs:
             '{vpp_ref:$ref, vpp_branch:$branch, vpp_commit:$commit, platform:$platform, gateway:$gateway,
               distro:$distro, arch:$arch, octeon_pmd:$pmd,
               patches:"none (upstream verbatim)",
-              packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer",
+              packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer; and the vpp .deb preinst no longer runs start-stop-daemon --stop --exec /usr/bin/vpp, which stopped any running VPP on every install and upgrade, so a new VPP can be installed while the old one forwards (it keeps its loaded image until restarted)",
               built_by:$built_by, workflow_run:$run}' > manifest.json
           # Flat names: `gh release create` uploads these as flat
           # assets, so a `debs/` prefix would make `sha256sum -c`
@@ -934,27 +992,44 @@ jobs:
           name: ${{ matrix.tag }}
           path: /pkg
 
-      # The regression guard for the postrm removal in `build`, and wider
-      # than it: no maintainer script in ANY published package may touch
-      # PCI driver bindings. Installing, upgrading or removing VPP must
-      # never unbind, rebind or rescan a device: the consumer binds the
-      # NIC's VFs and steers traffic into them, and upstream's vpp postrm
-      # pulling them from under a running VPP blackholed a gateway. This
-      # reads the control archives dpkg would run, so it catches the
-      # removal step regressing, upstream adding such code to another
-      # script or package, and debhelper inserting it.
-      - name: No maintainer script touches PCI driver bindings
+      # The regression guard for the postrm and preinst edits in `build`,
+      # and wider than them: no maintainer script in ANY published
+      # package may touch PCI driver bindings or stop a running VPP.
+      # Installing, upgrading or removing the packages must never unbind,
+      # rebind or rescan a device (the consumer binds the NIC's VFs and
+      # steers traffic into them; upstream's vpp postrm pulling them from
+      # under a running VPP blackholed a gateway), and must never stop a
+      # VPP the operator did not ask to stop (upstream's vpp preinst
+      # SIGTERMed every /usr/bin/vpp, so no new VPP could be staged while
+      # the old one forwarded). This reads the control archives dpkg
+      # would run, so it catches the edit steps regressing, upstream
+      # adding such code to another script or package, and debhelper
+      # inserting it.
+      #
+      # Unit control is allowed, as long as the only unit a script names
+      # is vpp's own: prerm stopping vpp.service on remove and postinst
+      # restarting it on upgrade reach only a VPP that unit started, and
+      # an operator running VPP under a consumer keeps the unit masked
+      # (README, install trap 1). Any other unit (a consumer's, say)
+      # could be the one running VPP, so naming it fails.
+      - name: No maintainer script touches PCI driver bindings or stops a running VPP
         run: |
           set -euo pipefail
           # sysfs PCI paths, the driver-control files under them, and
           # DPDK's binding tool. A match in a comment fails too: the
           # safe direction.
-          needle='/sys/bus/pci|/sys/devices/pci|\b(unbind|bind|drivers_probe|driver_override|new_id|remove_id|rescan)\b|devbind'
-          # The needle must catch the script it exists for, or a typo in
-          # it would pass everything.
+          pci='/sys/bus/pci|/sys/devices/pci|\b(unbind|bind|drivers_probe|driver_override|new_id|remove_id|rescan)\b|devbind'
+          # Stopping or signalling processes directly, rather than
+          # through vpp's unit.
+          stop='start-stop-daemon[^#]*(--stop|[[:space:]]-K\b)|\b(kill|pkill|killall|pgrep|pidof|fuser)\b'
+          # Each needle must catch the upstream line it exists for, or a
+          # typo in it would pass everything.
           printf '%s\n' 'echo ${f##*/} > ${d}/unbind' 'echo 1 > /sys/bus/pci/rescan' \
-            | grep -E "$needle" >/dev/null \
+            | grep -E "$pci" >/dev/null \
             || { echo "::error::the PCI-binding needle no longer matches upstream's unbinding postrm"; exit 1; }
+          printf '%s\n' 'start-stop-daemon --stop --exec /usr/bin/vpp || true' \
+            | grep -E "$stop" >/dev/null \
+            || { echo "::error::the process-stop needle no longer matches upstream's preinst line"; exit 1; }
           mapfile -t debs < <(find /pkg -name '*.deb' | sort)
           [ "${#debs[@]}" -gt 0 ] || { echo "::error::no .deb in the artifact"; exit 1; }
           bad=0
@@ -962,17 +1037,32 @@ jobs:
             ctl=$(mktemp -d)
             dpkg-deb -e "$deb" "$ctl"
             for s in preinst postinst prerm postrm config; do
-              [ -f "$ctl/$s" ] || continue
-              if hits=$(grep -nE "$needle" "$ctl/$s"); then
+              f="$ctl/$s"
+              [ -f "$f" ] || continue
+              if hits=$(grep -nE "$pci" "$f"); then
                 echo "::error::$(basename "$deb"): $s touches PCI driver bindings"
                 printf '%s\n' "$hits"
+                bad=1
+              fi
+              if hits=$(grep -nE "$stop" "$f"); then
+                echo "::error::$(basename "$deb"): $s stops or signals processes directly"
+                printf '%s\n' "$hits"
+                bad=1
+              fi
+              ctl_lines=$(grep -E '\b(systemctl|deb-systemd-invoke|deb-systemd-helper|invoke-rc\.d|update-rc\.d|service)\b' "$f" || true)
+              units=$( { grep -oE '[A-Za-z0-9@_.-]+\.(service|socket|target|timer|path|mount|scope|slice)\b' <<<"$ctl_lines" || true
+                         grep -oE '(^|[[:space:];&|])(invoke-rc\.d|update-rc\.d|service)[[:space:]]+[^[:space:]]+' <<<"$ctl_lines" | awk '{print $2}' || true
+                       } | sort -u)
+              if others=$(grep -vxE 'vpp(\.service)?' <<<"$units" | grep -v '^$'); then
+                echo "::error::$(basename "$deb"): $s controls a unit other than vpp's:"
+                printf '%s\n' "$others"
                 bad=1
               fi
             done
             rm -rf "$ctl"
           done
           [ "$bad" -eq 0 ] || exit 1
-          echo "no maintainer script in ${#debs[@]} packages touches PCI driver bindings"
+          echo "no maintainer script in ${#debs[@]} packages touches PCI driver bindings or stops a running VPP"
 
       - name: Install the built packages
         run: |
@@ -1273,14 +1363,15 @@ jobs:
             "" \
             "Variant: \`${{ matrix.platform }}\` · Octeon PMD: \`$pmd\` · No patches applied." \
             "" \
-            "**Two packaging deviations** (the only ones, both removals from the \`vpp\` .deb):" \
+            "**Three packaging deviations** (the only ones, all removals from the \`vpp\` .deb):" \
             "" \
             "- \`etc/sysctl.d/80-vpp.conf\` is removed. Applied at every boot, its \`vm.nr_hugepages=1024\` (written for 2 MB pages) is a 512 GiB hugepage request on 64K-page UniFi kernels — it bricked a 64 GB EFG on 2026-08-21. Hugepage sizing belongs to the consumer at attach." \
             "- The \`postrm\` is removed. Upstream's unbinds every device bound to vfio-pci, igb_uio or uio_pci_generic and rescans PCI, on remove, purge and every upgrade; an upgrade pulled the VFs out from under a running VPP. Device binding belongs to the consumer. An upgrade runs the installed package's postrm, so upgrading from a build that still has one still unbinds: stop VPP's user first." \
+            "- The \`preinst\` no longer stops a running VPP. Upstream's runs \`start-stop-daemon --stop --exec /usr/bin/vpp\` on every install and upgrade, stopping any VPP whoever started it. Without it a new VPP can be installed while the old one keeps forwarding on the image it loaded at start; restart it when ready. It still creates the vpp group." \
             "" \
             "See the README's install section." \
             "" \
-            "Verified in CI before publication: glibc symbol floor ≤ ${{ matrix.glibc_floor }}, no unresolved shared libraries, Octeon driver present, no maintainer script that touches PCI driver bindings, and the .debs install cleanly into a stock ${{ matrix.distro }}. Against unredacted/packetframe@${{ needs.resolve.outputs.packetframe_sha }} (${{ inputs.packetframe-ref || 'main' }}): its VPP sampler plugin builds and passes its live-VPP smoke test in this VPP, its binary-API bindings regenerate unchanged from this VPP's API bundle, and its vpp-offload parsers read this VPP's CLI output as programmed." \
+            "Verified in CI before publication: glibc symbol floor ≤ ${{ matrix.glibc_floor }}, no unresolved shared libraries, Octeon driver present, no maintainer script that touches PCI driver bindings or stops a running VPP, and the .debs install cleanly into a stock ${{ matrix.distro }}. Against unredacted/packetframe@${{ needs.resolve.outputs.packetframe_sha }} (${{ inputs.packetframe-ref || 'main' }}): its VPP sampler plugin builds and passes its live-VPP smoke test in this VPP, its binary-API bindings regenerate unchanged from this VPP's API bundle, and its vpp-offload parsers read this VPP's CLI output as programmed." \
             "" \
             "\`vpp-api-json.tar.gz\` is the API-definition bundle for binary-API codegen (consumed by unredacted/packetframe's vpp-offload module); it is published separately so codegen does not download the .debs." \
             "" \
