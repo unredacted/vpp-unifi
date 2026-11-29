@@ -4,14 +4,12 @@ name: Pin consistency
 # for Debian 11 and pins/efg-trixie.toml for Debian 13) must build the
 # same VPP. The consumer, PacketFrame's vpp-offload, checks VPP's API
 # CRCs at attach, so builds from different sources would fail there on
-# one OS generation. build.yml derives each tag from its pin alone and
-# skips a pin whose tag is already published, so a bump that edits one
-# pin and not its siblings would ship divergent builds silently. This
-# check fails that PR instead.
+# one OS generation. build.yml skips a pin that already has a published
+# build, so a bump that edits one pin and not its siblings would ship
+# divergent builds silently. This check fails that PR instead.
 #
-# Kept out of build.yml on purpose: a change to build.yml rebuilds and
-# REPLACES every published release (see its resolve step), and consumers
-# pin those assets by sha256.
+# Kept out of build.yml on purpose: this check runs on pull requests,
+# and build.yml, which can publish, runs only on main or by dispatch.
 
 on:
   pull_request:
