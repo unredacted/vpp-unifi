@@ -1,10 +1,19 @@
 name: VPP build
 
 # Builds UNMODIFIED upstream VPP for UniFi gateways and publishes each
-# build under its own release tag, `vpp-<ref>-<platform>-<distro>-<arch>`,
-# or `vpp-<ref>-<commit:9>-<platform>-<distro>-<arch>` for a pin that builds
-# a commit on a release's stable branch (`branch` + `commit`; see
+# build under its own release tag, `vpp-<ref>-<platform>-<distro>-<arch>-b<N>`,
+# or `vpp-<ref>-<commit:9>-<platform>-<distro>-<arch>-b<N>` for a pin that
+# builds a commit on a release's stable branch (`branch` + `commit`; see
 # pins/efg-bullseye.toml).
+#
+# N is this workflow's run number, handed to VPP as BUILD_NUMBER, VPP's own
+# hook for it (src/scripts/version): the packages are versioned
+# <version>~b<N>-<platform>, e.g. 26.10.0-16~gb4caea981~b27-octeon9. Every
+# build that publishes is a new release with a new package version, so a
+# rebuild of the same VPP source never replaces a published release's
+# assets and never looks already installed to anything comparing versions.
+# Releases published before build numbers (tags without -b<N>) stay as
+# they are.
 #
 # Why this repo exists: no VPP package exists for Debian 11 arm64
 # anywhere (fd.io ships noble/jammy arm64 + bookworm amd64; Debian has
@@ -14,10 +23,10 @@ name: VPP build
 # link VPP against the fleet's libc; this is where.
 #
 # One pin file per gateway target under pins/ (see pins/efg-bullseye.toml).
-# The artifacts are a function of the PIN ALONE (plus this workflow's
-# build config), so the resolve job checks whether each pin's exact
-# artifact is already published and skips the build entirely if so —
-# even an accidental trigger costs seconds.
+# What gets built is a function of the PIN (plus this workflow's build
+# config), so the resolve job checks whether any build of each pin is
+# already published and skips the build entirely if so — even an
+# accidental trigger costs seconds.
 #
 # Native arm64 runners (free for public repos) with a distro container
 # matching the pin: no QEMU, no cross-compile, correct glibc by
@@ -37,12 +46,11 @@ name: VPP build
 
 on:
   push:
-    # main ONLY. This workflow has contents:write and derives a
-    # canonical release tag from each pin alone, so an unfiltered push
-    # trigger would let any collaborator's feature branch publish that
-    # tag — and the later main run would then SKIP its build on the
-    # existence check, leaving the fleet's artifact built from unmerged
-    # workflow code.
+    # main ONLY. This workflow has contents:write and publishes a
+    # release for each pin, so an unfiltered push trigger would let any
+    # collaborator's feature branch publish one — and the later main run
+    # would then SKIP its build on the existence check, leaving the
+    # fleet's artifact built from unmerged workflow code.
     branches: [main]
     paths:
       - 'pins/**'
@@ -50,7 +58,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: 'Rebuild even if published, REPLACING its assets (new hashes under the same tag)'
+        description: 'Rebuild even if published (a new release with a new build number; published ones are never touched)'
         type: boolean
         default: false
       publish:
@@ -105,20 +113,21 @@ jobs:
           force='${{ inputs.force }}'
           only='${{ inputs.pin }}'
 
-          # The tag is derived from each PIN alone, but the artifact is
-          # a function of the pin AND this workflow's build config. A
-          # push that changes this file is detected, but a published
-          # release is NOT rebuilt for it: consumers pin each asset by
+          # A pin counts as published when any build of it is: its base
+          # tag (below) bare, from before build numbers, or with any -b<N>.
+          # A push that changes this file is detected, but a published pin
+          # is NOT rebuilt for it, so a workflow edit never puts a new
+          # build in front of consumers by itself. When a workflow change
+          # alters what gets built, dispatch with `force`: that publishes
+          # a NEW release under a new build number and package version,
+          # and consumers move to it when they re-pin. Nothing ever
+          # replaces a published release's assets: consumers pin each by
           # sha256 (unredacted/ansible-edge-network's recovery playbook
-          # does), so replacing the assets under a tag breaks every pin
-          # with no trace of why — what a re-upload under the same
-          # version did on 2026-10-04. A published release still matches
-          # its own SHA256SUMS and manifest, and its manifest's built_by
-          # names the workflow commit that built it.
-          #
-          # When a workflow change alters what gets built, move the pin
-          # (a new commit names a new tag), or dispatch with `force` to
-          # replace the release deliberately and re-pin consumers.
+          # does), and a re-upload under the same version broke every pin
+          # with no trace of why on 2026-10-04.
+          build_number='${{ github.run_number }}'
+          echo "$build_number" | grep -Eq '^[0-9]+$' || { echo "::error::run_number '$build_number' is not a number"; exit 1; }
+          published=$(gh release list --repo '${{ github.repository }}' --limit 1000 --json tagName --jq '.[].tagName')
           wf_changed=false
           if [ '${{ github.event_name }}' = 'push' ] && \
              [ -n "$BEFORE" ] && \
@@ -171,23 +180,34 @@ jobs:
             if [ -n "$branch" ]; then
               echo "$commit" | grep -Eq '^[0-9a-f]{40}$' \
                 || { echo "::error::$pin sets branch '$branch' but commit '$commit' is not a full 40-hex sha"; exit 1; }
-              tag="vpp-${ref}-${commit:0:9}-${platform}-${distro}-${arch}"
+              base="vpp-${ref}-${commit:0:9}-${platform}-${distro}-${arch}"
             else
-              tag="vpp-${ref}-${platform}-${distro}-${arch}"
+              base="vpp-${ref}-${platform}-${distro}-${arch}"
             fi
+            tag="${base}-b${build_number}"
             echo "$pin -> $tag (gateway: $gateway)"
 
+            # Fixed-string prefix match, then the exact shape: a ref like
+            # v26.10 carries a regex dot.
+            have=$(grep -F -- "$base" <<<"$published" \
+              | while IFS= read -r t; do
+                  case "${t#"$base"}" in
+                    '') echo "$t" ;;
+                    -b*) n="${t#"$base"-b}"; [ -n "$n" ] && [ -z "${n//[0-9]/}" ] && echo "$t" ;;
+                  esac
+                done || true)
+            have_list=$(printf '%s' "$have" | tr '\n' ' ')
             needs_build=false
             if [ "$force" = "true" ]; then
               needs_build=true
-              echo "  force requested; rebuilding"
-            elif ! gh release view "$tag" --repo '${{ github.repository }}' >/dev/null 2>&1; then
+              echo "  force requested; building $tag${have:+ beside the published $have_list}"
+            elif [ -z "$have" ]; then
               needs_build=true
               echo "  not yet published; building"
             elif [ "$wf_changed" = "true" ]; then
-              echo "::warning::$tag is already published and this push changed the build workflow; it is NOT rebuilt, so consumers' sha256 pins stay valid. If the change alters what gets built, move the pin or dispatch with force (replaces the assets)."
+              echo "::warning::$base is already published ($have_list) and this push changed the build workflow; it is NOT rebuilt. If the change alters what gets built, dispatch with force: that publishes a new numbered release, and consumers re-pin to it."
             else
-              echo "::notice::$tag is already published; nothing to build. Re-run with force to rebuild."
+              echo "::notice::$base is already published ($have_list); nothing to build. Dispatch with force for a new numbered build."
             fi
 
             if [ "$needs_build" = "true" ]; then
@@ -197,9 +217,10 @@ jobs:
                 --arg platform "$platform" --arg gateway "$gateway" \
                 --arg distro "$distro" --arg arch "$arch" \
                 --arg glibc_floor "$glibc_floor" --arg tag "$tag" \
+                --arg build_number "$build_number" \
                 '. + [{pin:$pin, ref:$ref, commit:$commit, branch:$branch, platform:$platform,
                        gateway:$gateway, distro:$distro, arch:$arch,
-                       glibc_floor:$glibc_floor, tag:$tag}]' <<<"$entries")
+                       glibc_floor:$glibc_floor, tag:$tag, build_number:$build_number}]' <<<"$entries")
             fi
           done
 
@@ -234,6 +255,10 @@ jobs:
     # `Container prerequisites` never reached VPP's nested apt-get.)
     env:
       DEBIAN_FRONTEND: noninteractive
+      # VPP's src/scripts/version appends `~b$BUILD_NUMBER` to the version
+      # cmake configures with, so every package, VPP_BUILD_VER and `show
+      # version` carry this build's number. `Package .debs` checks it.
+      BUILD_NUMBER: ${{ matrix.build_number }}
     # Container jobs get `sh -e` as the default shell, and dash has no
     # `set -o pipefail` — the first build attempt died on line 1 of the
     # first step. Everything below is bash; the bootstrap step opts
@@ -542,6 +567,16 @@ jobs:
           mkdir -p /out/debs
           find build-root -maxdepth 1 -name '*.deb' -exec cp {} /out/debs/ \;
           [ -n "$(ls -A /out/debs)" ] || { echo "::error::no .debs produced"; exit 1; }
+          # Every package carries this build's number (see the job's
+          # BUILD_NUMBER): a version without it would publish a rebuild
+          # that version comparisons cannot tell from an earlier one.
+          for f in /out/debs/*.deb; do
+            v=$(dpkg-deb -f "$f" Version)
+            case "$v" in
+              *"~b${BUILD_NUMBER}-"*|*"~b${BUILD_NUMBER}") echo "$(basename "$f"): $v" ;;
+              *) echo "::error::$(basename "$f") is versioned '$v', without this build's ~b${BUILD_NUMBER}"; exit 1 ;;
+            esac
+          done
           # GitHub replaces `~` in release asset names with `.`. A build
           # past a tag is versioned like 26.06.0-16~g8a556fbe1, so name
           # the files as GitHub will store them: SHA256SUMS then names
@@ -921,8 +956,12 @@ jobs:
             --arg pmd "${PMD_FAMILY:-unknown}" \
             --arg built_by '${{ github.repository }}@${{ github.sha }}' \
             --arg run '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}' \
+            --arg tag '${{ matrix.tag }}' \
+            --arg build_number '${{ matrix.build_number }}' \
+            --arg version "$(dpkg-deb -f "$(find debs -name 'vpp_*.deb' -print -quit)" Version)" \
             '{vpp_ref:$ref, vpp_branch:$branch, vpp_commit:$commit, platform:$platform, gateway:$gateway,
               distro:$distro, arch:$arch, octeon_pmd:$pmd,
+              release_tag:$tag, build_number:$build_number, package_version:$version,
               patches:"none (upstream verbatim)",
               packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer; and the vpp .deb preinst no longer runs start-stop-daemon --stop --exec /usr/bin/vpp, which stopped any running VPP on every install and upgrade, so a new VPP can be installed while the old one forwards (it keeps its loaded image until restarted)",
               built_by:$built_by, workflow_run:$run}' > manifest.json
@@ -1202,8 +1241,9 @@ jobs:
 
       # A packetframe ref whose action predates `vpp-debs` would only warn
       # about the input and test the VPP its SOURCE.json names instead: a
-      # pass that says nothing about this build. Versions cannot tell them
-      # apart (a forced rebuild keeps the version), so compare contents:
+      # pass that says nothing about this build. Compare contents rather
+      # than versions (releases from before build numbers share one
+      # version across rebuilds):
       # every file of each package the plugin builds and runs against, as
       # installed, must be the file in this build's deb.
       - name: The plugin was tested against this build's packages
@@ -1363,6 +1403,8 @@ jobs:
             "" \
             "Variant: \`${{ matrix.platform }}\` · Octeon PMD: \`$pmd\` · No patches applied." \
             "" \
+            "Build ${{ matrix.build_number }}: package version \`$(jq -r '.package_version' manifest.json)\`. Each build of a VPP source is its own release with its own package version; none is ever replaced." \
+            "" \
             "**Three packaging deviations** (the only ones, all removals from the \`vpp\` .deb):" \
             "" \
             "- \`etc/sysctl.d/80-vpp.conf\` is removed. Applied at every boot, its \`vm.nr_hugepages=1024\` (written for 2 MB pages) is a 512 GiB hugepage request on 64K-page UniFi kernels — it bricked a 64 GB EFG on 2026-08-21. Hugepage sizing belongs to the consumer at attach." \
@@ -1377,31 +1419,20 @@ jobs:
             "" \
             "Install order and operational guidance: this repo's README.")
           branch='${{ matrix.branch }}'
-          title="VPP ${{ matrix.ref }}${branch:+ + ${branch}@${commit:0:9}} (${{ matrix.platform }}, ${{ matrix.distro }}/${{ matrix.arch }})"
+          title="VPP ${{ matrix.ref }}${branch:+ + ${branch}@${commit:0:9}} (${{ matrix.platform }}, ${{ matrix.distro }}/${{ matrix.arch }}) build ${{ matrix.build_number }}"
           # Flat asset names, matching SHA256SUMS — see the manifest
           # step's note on why that matters after a download.
           #
-          # The tag can already exist only on a `force` dispatch (resolve
-          # rebuilds nothing else that is published): refuse otherwise,
-          # since replacing assets breaks every consumer's sha256 pin.
-          # With force, update in place (`--clobber`) rather than
-          # delete-and-recreate, so there is no window where the release
-          # consumers point operators at does not exist.
+          # The tag carries this run's number, so it exists already only
+          # if this run published it (a re-run of a failed publish job):
+          # refuse rather than replace assets consumers may have pinned.
           if gh release view "$tag" --repo '${{ github.repository }}' >/dev/null 2>&1; then
-            if [ '${{ inputs.force }}' != 'true' ]; then
-              echo "::error::$tag is already published; refusing to replace its assets without a force dispatch"
-              exit 1
-            fi
-            echo "::warning::$tag exists — replacing its assets (force): consumers pinning its sha256 must re-pin"
-            gh release edit "$tag" --repo '${{ github.repository }}' \
-              --title "$title" --notes "$notes"
-            gh release upload "$tag" --repo '${{ github.repository }}' --clobber \
-              debs/*.deb vpp-api-json.tar.gz manifest.json SHA256SUMS
-          else
-            gh release create "$tag" \
-              --repo '${{ github.repository }}' \
-              --title "$title" \
-              --notes "$notes" \
-              debs/*.deb vpp-api-json.tar.gz manifest.json SHA256SUMS
+            echo "::error::$tag is already published; a release's assets are never replaced"
+            exit 1
           fi
+          gh release create "$tag" \
+            --repo '${{ github.repository }}' \
+            --title "$title" \
+            --notes "$notes" \
+            debs/*.deb vpp-api-json.tar.gz manifest.json SHA256SUMS
           echo "::notice::published $tag"

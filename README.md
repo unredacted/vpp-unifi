@@ -49,13 +49,30 @@ provide, so VPP's **native octeon driver** — built only under
 Each build publishes under a tag of the form:
 
 ```
-vpp-<vpp ref>-<platform>-<distro>-<arch>
-vpp-<vpp ref>-<commit:9>-<platform>-<distro>-<arch>   # a commit on the release's stable branch
+vpp-<vpp ref>-<platform>-<distro>-<arch>-b<N>
+vpp-<vpp ref>-<commit:9>-<platform>-<distro>-<arch>-b<N>   # a commit on the release's stable branch
 ```
 
-e.g. `vpp-v26.06-octeon9-bullseye-arm64` (the v26.06 tag) and
-`vpp-v26.06-8a556fbe1-octeon9-bullseye-arm64` (v26.06 plus the fixes on
-`stable/2606` up to 8a556fbe1). FD.io has tagged no point release since
+e.g. `vpp-v26.10-b4caea981-octeon9-trixie-arm64-b27` (v26.10 plus the
+fixes on `stable/2610` up to b4caea981, build 27).
+
+`N` is the build workflow's run number, which VPP's own version script
+appends to the package version as `~b<N>`: build 27 of that source is
+`26.10.0-16~gb4caea981~b27-octeon9`, in every package, in `show
+version` and in what VPP plugins are built against. A rebuild of the
+same source (after a packaging fix, say) is a new release with a new
+version; a published release's assets are never replaced. dpkg orders
+numbered builds by `N`.
+
+Releases published before build numbers (2026-11-28 and earlier) have
+no `-b<N>` and no `~b<N>`, e.g. `vpp-v26.06-octeon9-bullseye-arm64` (the
+v26.06 tag) and `vpp-v26.06-8a556fbe1-octeon9-bullseye-arm64` (v26.06
+plus the fixes on `stable/2606` up to 8a556fbe1). `vpp-v26.10-*` was
+rebuilt under its tag on 2026-11-28 without a version change. A `~`
+sorts before the end of a version, so dpkg ranks the first numbered
+build of a source below that source's unnumbered release: `dpkg -i`
+installs it anyway, warning that it is downgrading, while `apt-get
+install` of the package by name would keep the unnumbered one. FD.io has tagged no point release since
 v22.10.1; a release's fixes land on its `stable/YYMM` branch, so a pin
 names that branch and the exact commit on it (see `pins/efg-bullseye.toml`). Tags are deliberately
 gateway-agnostic: two gateways sharing a platform share one artifact.
@@ -70,7 +87,8 @@ Release assets:
   `vpp-offload` module); published separately so codegen never
   downloads ~100 MB of .debs
 - `manifest.json` — exact upstream commit, platform, driver inventory,
-  and the workflow run that produced it
+  the release tag, build number and package version, and the workflow
+  run that produced it
 - `SHA256SUMS`
 
 A release only appears after CI has verified the packages in a clean
@@ -97,7 +115,9 @@ v26.10 build has not (the lab gateway runs UniFi OS 6.x), so UniFi OS
 5.x stays on v26.06 until it has.
 
 A consumer's VPP plugins are built for one VPP version, and VPP refuses
-any other at load (VPP itself still starts). PacketFrame's sampler
+any other at load (VPP itself still starts). The build number is part
+of that version, so a plugin built for one build of a VPP source does
+not load into another. PacketFrame's sampler
 plugin, the VPP path of its flow export, is built for the release its
 `SOURCE.json` names: on v26.10 it needs a PacketFrame built from
 packetframe#403 or later, or flow export loses its VPP-path samples.
@@ -280,14 +300,15 @@ same for the GitHub Actions. By hand, the steps are:
    branch that fixes it; dispatch the build with `packetframe-ref` set
    to that branch (procedure: packetframe's
    `crates/modules/vpp-offload/vpp-api/README.md`, "The gate").
-3. The workflow skips entirely if the exact artifact is already
-   published (the tag is a function of the pin), so accidental
-   triggers cost seconds. A published release is never rebuilt
-   because `build.yml` changed: consumers pin its assets by sha256,
-   and replacing them would break every pin. `workflow_dispatch`
-   offers `force` (rebuild anyway, replacing the release's assets, so
-   consumers must re-pin) and `publish=false` (build-and-verify
-   only).
+3. The workflow skips entirely if any build of the pin is already
+   published (a release whose tag is the pin's, with or without
+   `-b<N>`), so accidental triggers cost seconds. A published pin is
+   never rebuilt because `build.yml` changed. `workflow_dispatch`
+   offers `force` (build anyway: a new release under a new build
+   number and package version, beside the published ones, which
+   consumers move to when they re-pin) and `publish=false`
+   (build-and-verify only). No run replaces a published release's
+   assets: consumers pin them by sha256.
 4. Consumers upgrade on their own schedule — that separation is the
    point: VPP artifacts change maybe twice a year, consumer releases
    monthly, and rollback must be independent in both directions. Old
