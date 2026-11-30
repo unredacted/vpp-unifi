@@ -36,5 +36,5 @@ glibc_floor = "2.41"
 [vpp]
 ref = "v26.10"
 branch = "stable/2610"
-commit = "b4caea9817032447f0ee29ffecec35b46a7143dd"
+commit = "18220f2488d29043bb21da6567143e78d8f79ec1"
 platform = "octeon9"
