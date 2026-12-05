@@ -419,8 +419,21 @@ jobs:
           set -euo pipefail
           series="${CMAKE_VERSION%.*}"
           tarball="cmake-${CMAKE_VERSION}-linux-aarch64.tar.gz"
-          curl -fsSL -o "/tmp/${tarball}" \
-            "https://cmake.org/files/v${series}/${tarball}"
+          # Kitware publishes the same tarball as a GitHub release asset
+          # (same SHA-256), so try that first and cmake.org second: a
+          # cmake.org outage failed every build on 2026-12-05. The
+          # checksum, not the host, is what makes the file trustworthy.
+          fetched=''
+          for url in \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/${tarball}" \
+            "https://cmake.org/files/v${series}/${tarball}"; do
+            if curl -fsSL --retry 3 --retry-connrefused -o "/tmp/${tarball}" "$url"; then
+              fetched=$url; break
+            fi
+            echo "::warning::could not fetch ${tarball} from ${url}"
+          done
+          [ -n "$fetched" ] || { echo "::error::${tarball} unavailable from every source"; exit 1; }
+          echo "fetched ${tarball} from ${fetched}"
           echo "${CMAKE_SHA256}  /tmp/${tarball}" | sha256sum -c -
           # --strip-components=1 into /usr/local keeps cmake's modules
           # in the share/ path it resolves relative to the binary.
