@@ -19,8 +19,8 @@ Someone has to link VPP against the fleet's libc. This repo is where.
 
 **We ship no patches. This is repackaging, not forking.** Every build
 clones upstream `FDio/vpp` at a pinned release tag, asserts the working
-tree is clean, and only passes build-config make variables (platform
-selection, DPDK driver enable lists). The published manifest records
+tree is clean, and only passes build-config make variables (such as
+platform selection). The published manifest records
 the exact upstream commit.
 
 ## Supported gateways
