@@ -176,8 +176,10 @@ commit = "b4caea9817032447f0ee29ffecec35b46a7143dd"
 #               native octeon driver (armv8.2-a+crc+crypto, 128B cache
 #               lines — correct for CN96xx). Required for the EFG;
 #               see above for why the DPDK PMD path cannot work.
-#   "generic" = baseline armv8-a, no octeon driver. Useful only for
-#               non-datapath testing of VPP itself.
+#   "generic" = baseline armv8-a, no octeon driver of any kind (DPDK's
+#               cnxk PMDs stay disabled, as upstream ships them), so
+#               the workflow's driver check fails it: it cannot publish.
+#               Useful only for local, non-datapath testing of VPP.
 #   "cn9k"    = legacy DPDK-era tuning (octeontx2-era pins like
 #               v22.02): DPDK_MACHINE=cn9k + -mcpu=octeontx2.
 platform = "octeon9"
