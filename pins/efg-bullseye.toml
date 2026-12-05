@@ -145,10 +145,10 @@ ref = "v26.10"
 # The release's maintenance fixes. FD.io has tagged no point release
 # (vYY.MM.N) since v22.10.1: fixes for a release land on its
 # `stable/YYMM` branch, and FD.io's own packages are built from that
-# branch (versioned like 26.10.0-16~gb4caea981). So `branch` names that
+# branch (versioned like 26.10.0-24~g18220f248). So `branch` names that
 # stable branch and `commit` the exact commit on it to build, in full.
 # The workflow checks the commit is on `branch` and descends from `ref`,
-# and names the release after both (vpp-v26.10-b4caea981-...). The
+# and names the release after both (vpp-v26.10-18220f248-...). The
 # branch moves; the commit is what makes the build reproducible, and
 # moving to newer fixes is a deliberate bump of `commit`.
 #
@@ -156,12 +156,20 @@ ref = "v26.10"
 # strict pin: the workflow fails if the tag resolves elsewhere (upstream
 # retag).
 #
-# b4caea981 = v26.10 + 16 (stable/2610 head, 2026-11-18). Two touch
-# code: the punt-drop feature arc (d5679a54c) and ip6-nd no longer
-# learning the router's own addresses (9376905b9); the rest are CI and
-# docs. The one .api change, in ip.api, adds an error counter
+# 18220f248 = v26.10 + 24 (stable/2610, 2026-11-25). The eight since
+# the previous pin (b4caea981): FIB swaps in the paths of a source new
+# to an entry (2ac83b35d); ethernet no longer asserts on a midchain
+# adjacency when a MAC changes (8afdfb2ab); L2 refuses L3-only bridge
+# and xconnect members (b489efa5b); SPAN GRE refuses destinations with
+# no output node (3aa9cfdc5); the route lookup/dump API is marked
+# thread safe (18220f248); and three build fixes (GCC 15, exported
+# headers, uint -> u32). No .api file changed. Before those, two
+# touched code: the punt-drop feature arc (d5679a54c) and ip6-nd no
+# longer learning the router's own addresses (9376905b9); their one
+# .api change, in ip.api, adds an error counter
 # (neighbor_advertisement_target_local), not a message, so no API CRC
-# moves. The fixes the previous pin (stable/2606 at 8a556fbe1) was
+# moves. Left for the next bump: ee2745cd3 (dispatch-trace crash, only
+# with dispatch tracing on) and 367623861 (snort plugin). The fixes the previous pin (stable/2606 at 8a556fbe1) was
 # taken for are all on this branch too: the ip6-nd link-local NS crash
 # (7289cb00f), NS validation before learning (5eb79c9f2), monotonic VPP
 # time (ab5beac21), no os_panic on an untranslatable ICMP inner protocol
