@@ -140,6 +140,7 @@ jobs:
               echo
               echo "- The build-and-verify run this workflow started on the branch (publish off) passed, and \`Pin consistency\` passed."
               echo "- Comments in the pins that describe the previous commit are updated."
+              echo "- If the pins carry hotfix patches (\`patches = ...\`), each is checked against the new commit: dropped if upstream now has it, otherwise moved to a set named for the new commit (\`patches/<ref>-<commit:9>/\`) and the pins pointed at it. \`Pin consistency\` fails while a set does not apply."
               echo "- Merging publishes \`vpp-${ref}-${head:0:9}-<platform>-<distro>-<arch>-b<N>\` for each pin (N: that build run's number); consumers pin the new release's hashes on their own schedule."
               echo
               echo "Opened by [VPP upstream watch](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
@@ -303,6 +304,7 @@ jobs:
               echo
               echo "- The build-and-verify run this workflow started on the branch (publish off) passed, and \`Pin consistency\` passed."
               echo "- The pins' comments describe the new line: what changed for the hardware (the octeon driver, octeon-roc), and that it is not yet run on a gateway. The README's Supported gateways table names the new tags."
+              echo "- If the pins carry hotfix patches (\`patches = ...\`), each is checked against the new line: dropped if upstream now has it, otherwise ported to a set named for the new source and the pins pointed at it."
               echo
               echo "Merging publishes \`vpp-${latest}${head:+-${head:0:9}}-<platform>-<distro>-<arch>-b<N>\` for each pin and moves nothing on a gateway. Then PacketFrame re-vendors against it, and a lab gateway runs it before any production one."
               echo

@@ -1,7 +1,7 @@
 # vpp-unifi
 
-Unmodified upstream [VPP](https://fd.io/) built and packaged for
-Ubiquiti UniFi gateways.
+Upstream [VPP](https://fd.io/) built and packaged for Ubiquiti UniFi
+gateways, with a fix of our own only as a labelled, temporary hotfix.
 
 ## Why this exists
 
@@ -17,11 +17,18 @@ combination nobody publishes VPP packages for, at any version:
 
 Someone has to link VPP against the fleet's libc. This repo is where.
 
-**We ship no patches. This is repackaging, not forking.** Every build
-clones upstream `FDio/vpp` at a pinned release tag, asserts the working
-tree is clean, and only passes build-config make variables (such as
-platform selection). The published manifest records
-the exact upstream commit.
+**This is repackaging, not forking.** Every build clones upstream
+`FDio/vpp` at a pinned release tag or stable-branch commit, asserts the
+working tree is clean, and only passes build-config make variables (such
+as platform selection). The published manifest records the exact
+upstream commit.
+
+The one exception is a **hotfix patch set**: a fix we need on our
+gateways before upstream has it, applied on top of the pinned commit,
+labelled in the release tag (`-hf<id>`), listed patch by patch in the
+manifest and release notes, and carried only until it is upstreamed
+(see [Hotfix patches](#hotfix-patches)). A build without one is upstream
+verbatim.
 
 ## Supported gateways
 
@@ -50,7 +57,8 @@ Each build publishes under a tag of the form:
 
 ```
 vpp-<vpp ref>-<platform>-<distro>-<arch>-b<N>
-vpp-<vpp ref>-<commit:9>-<platform>-<distro>-<arch>-b<N>   # a commit on the release's stable branch
+vpp-<vpp ref>-<commit:9>-<platform>-<distro>-<arch>-b<N>        # a commit on the release's stable branch
+vpp-<vpp ref>-<commit:9>-hf<id>-<platform>-<distro>-<arch>-b<N> # that commit plus a hotfix patch set
 ```
 
 e.g. `vpp-v26.10-b4caea981-octeon9-trixie-arm64-b27` (v26.10 plus the
@@ -104,6 +112,42 @@ unredacted/packetframe (tags `vpp-v26.06-octeon9-bullseye-arm64`,
 `vpp-v22.02-generic-bullseye-arm64` — the AF↔VF mailbox-proof
 artifact — and `vpp-v26.06-generic-bullseye-arm64`). Those releases
 remain there for link stability; everything new publishes here.
+
+## Hotfix patches
+
+A pin may name a hotfix patch set, `patches = "<set>"`: a directory
+`patches/<set>/` of `git format-patch` files. `build.yml` applies them in
+name order on top of the pinned commit with `git am` (fixed committer,
+author dates, so the same set gives the same commits and package
+version on every build), and the release tag gains `-hf<id>`, the first
+8 hex of the sha256 of the set's files in that order. A changed patch is
+a new tag and so a new build. The manifest lists each patch (file,
+sha256, subject), the set and the patched head; the release notes and
+title say it is a hotfix build.
+
+A patch is carried here only when all of these hold:
+
+- it fixes a problem seen on our gateways, and the fix is for upstream:
+  written against upstream's code, in upstream's style, with a commit
+  message upstream could take as it is;
+- it is tested on a lab gateway before any production gateway installs
+  the hotfix build (a hotfix release is published like any other, and
+  installing it is the consumer's choice, as always);
+- it is sent upstream once a gateway has run it, and dropped from the
+  set when the pin moves to a commit that carries it. A set is named for
+  the source it applies to (`v26.10-18220f248`), so a bump of `commit`
+  means a new set: every patch is looked at again, and one upstream now
+  has is not ported.
+
+`.github/workflows/pins.yml` checks on every PR that each pin's set
+applies to the commit it pins, and that the pins for one gateway name
+the same set.
+
+Current set (`v26.10-18220f248`, both EFG pins):
+
+| Patch | Fixes | Upstream |
+|---|---|---|
+| `0001-octeon-bound-tx-by-the-SQB-flow-control-count-and-co.patch` | The octeon driver's non-TM send path bounded a send queue only by its own count, which chained packets drive below zero; a burst then overfilled the queue past its SQBs and the NIX disabled it (`NIX_SQINT_SQB_ALLOC_FAIL`, `LMT_ERR` errcode 6). One port goes dark, or every buffer drains into the dead queue and nothing forwards. | Not yet sent; unchanged on master as of 2026-12-16 |
 
 ## Installing on a gateway
 
@@ -327,9 +371,10 @@ same for the GitHub Actions. By hand, the steps are:
 
 The build scripts and configuration in this repo are
 GPL-3.0-or-later (see [LICENSE](LICENSE)). The **published artifacts
-are built from unmodified upstream VPP source**, licensed Apache-2.0
-by the fd.io project; this repo adds no code to them and applies no
-patches. There are exactly THREE packaging deviations, all removals
+are built from upstream VPP source**, licensed Apache-2.0 by the fd.io
+project. A release without `-hf` in its tag is unmodified upstream
+source; one with it carries the hotfix patches its manifest lists,
+written for upstream and under upstream's license, and nothing else. There are exactly THREE packaging deviations, all removals
 from the `vpp` .deb, each made after it took a router down:
 `etc/sysctl.d/80-vpp.conf` is removed (it bricked a router; install
 trap 3 above); the `postrm` is removed (it unbinds every user-mode PCI
@@ -337,7 +382,6 @@ device on upgrade, remove and purge, and blackholed a router's
 traffic); and the `preinst`'s `start-stop-daemon --stop --exec
 /usr/bin/vpp` line is removed (it stopped any running VPP on every
 install and upgrade). See "Upgrading while VPP runs" above. All three
-are recorded in each release's `manifest.json` and release notes. The upstream source is
-still built verbatim; anything beyond removing package content that
-harms the gateway would be a fork, and this repo refuses to become
-one.
+are recorded in each release's `manifest.json` and release notes. Beyond
+those removals and a labelled hotfix on its way upstream, changing VPP
+would be a fork, and this repo refuses to become one.

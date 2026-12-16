@@ -2,7 +2,12 @@ name: Pin consistency
 
 # Pins that serve one gateway (one per OS generation, e.g. pins/efg-bullseye.toml
 # for Debian 11 and pins/efg-trixie.toml for Debian 13) must build the
-# same VPP. The consumer, PacketFrame's vpp-offload, checks VPP's API
+# same VPP, hotfix patches included.
+#
+# A pin's hotfix patch set must also apply, with `git am`, to the commit
+# it pins: checked here on the PR, so a patch that no longer applies (an
+# upstream bump that already carries it, or moved the code) fails before
+# the merge rather than in the build that would publish. The consumer, PacketFrame's vpp-offload, checks VPP's API
 # CRCs at attach, so builds from different sources would fail there on
 # one OS generation. build.yml skips a pin that already has a published
 # build, so a bump that edits one pin and not its siblings would ship
@@ -13,10 +18,10 @@ name: Pin consistency
 
 on:
   pull_request:
-    paths: ['pins/**', '.github/workflows/pins.yml']
+    paths: ['pins/**', 'patches/**', '.github/workflows/pins.yml']
   push:
     branches: [main]
-    paths: ['pins/**', '.github/workflows/pins.yml']
+    paths: ['pins/**', 'patches/**', '.github/workflows/pins.yml']
   # vpp-upstream.yml dispatches this on the PRs it opens: a PR opened with
   # GITHUB_TOKEN does not trigger `pull_request`.
   workflow_dispatch:
@@ -31,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Compare ref, commit and platform across each gateway's pins
+      - name: Compare ref, commit, platform and patches across each gateway's pins
         shell: bash
         run: |
           set -euo pipefail
@@ -41,7 +46,7 @@ jobs:
             field() { grep -E "^\s*$1\s*=" "$pin" | head -1 | cut -d'"' -f2 || true; }
             gw=$(field gateway); [ -n "$gw" ] || gw=unknown
             platform=$(field platform); [ -n "$platform" ] || platform=generic
-            this="ref=$(field ref) branch=$(field branch) commit=$(field commit) platform=$platform"
+            this="ref=$(field ref) branch=$(field branch) commit=$(field commit) platform=$platform patches=$(field patches)"
             echo "$pin [$gw]: $this"
             if [ -z "${src[$gw]:-}" ]; then
               src[$gw]="$this|$pin"
@@ -49,4 +54,45 @@ jobs:
               echo "::error file=$pin::$pin builds VPP ($this) but ${src[$gw]#*|} builds (${src[$gw]%%|*}) for the same gateway '$gw'; bump every pin for a gateway together"
               exit 1
             fi
+          done
+
+  patches-apply:
+    name: Hotfix patches apply to their pinned commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Apply each pin's patch set to the commit it pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          declare -A done_sets=()
+          for pin in pins/*.toml; do
+            field() { grep -E "^\s*$1\s*=" "$pin" | head -1 | cut -d'"' -f2 || true; }
+            set_name=$(field patches)
+            [ -n "$set_name" ] || { echo "$pin: no hotfix patches"; continue; }
+            ref=$(field ref); branch=$(field branch); commit=$(field commit)
+            key="$set_name@${commit:-$ref}"
+            [ -z "${done_sets[$key]:-}" ] || { echo "$pin: $key already checked"; continue; }
+            echo "$set_name" | grep -Eq '^[A-Za-z0-9._-]+$' \
+              || { echo "::error file=$pin::patches '$set_name' is not a plain directory name"; exit 1; }
+            mapfile -t files < <(find "patches/$set_name" -maxdepth 1 -type f -name '*.patch' 2>/dev/null | LC_ALL=C sort)
+            [ "${#files[@]}" -gt 0 ] || { echo "::error file=$pin::patches/$set_name holds no *.patch"; exit 1; }
+            dir=$(mktemp -d)
+            if [ -n "$branch" ]; then
+              git clone -q --filter=blob:none --no-checkout --branch "$branch" https://github.com/FDio/vpp "$dir"
+              git -C "$dir" checkout -q --detach "$commit"
+            else
+              git clone -q --depth 1 --branch "$ref" https://github.com/FDio/vpp "$dir"
+            fi
+            base=$(git -C "$dir" rev-parse HEAD)
+            # As build.yml applies them.
+            git -C "$dir" -c user.name='vpp-unifi' -c user.email='vpp-unifi@users.noreply.github.com' \
+              am -q --committer-date-is-author-date --no-3way "${files[@]/#/$PWD/}" \
+              || { echo "::error file=$pin::patch set $set_name does not apply to ${base}"; exit 1; }
+            echo "$pin: $set_name applies to ${base:0:9}:"
+            git -C "$dir" log --format='  %h %s' "$base"..HEAD
+            echo "  version: $(cd "$dir" && src/scripts/version)"
+            done_sets[$key]=1
+            rm -rf "$dir"
           done
