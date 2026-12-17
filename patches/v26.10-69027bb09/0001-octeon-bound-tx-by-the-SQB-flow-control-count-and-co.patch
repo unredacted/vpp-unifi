@@ -1,0 +1,123 @@
+From b384ddfe7dde430ca22cc5c02cf6c8f90c5a9b05 Mon Sep 17 00:00:00 2001
+From: Zach <zach@unredacted.org>
+Date: Wed, 16 Dec 2026 17:30:00 -0600
+Subject: [PATCH] octeon: bound tx by the SQB flow-control count and count tail
+ segments
+
+Type: fix
+
+The non-TM tx path bounded what it hands a send queue only by n_enq,
+packets enqueued minus buffers the NIC freed back to the per-thread
+aura. The NIC frees every segment of a chained packet, so each chained
+packet sent left n_enq one lower per extra segment. On a port that
+sends many chained packets (l2 flood clones, jumbo frames received as
+chains) n_enq runs below zero and wraps, and from then on
+txq->size - n_enq bounds nothing.
+
+A burst then overfills the send queue past its SQBs. The NIX raises
+NIX_SQINT_SQB_ALLOC_FAIL and NIX_SQINT_LMT_ERR (errcode 6, SQB_NULL)
+and sets lmt_dis: the queue never sends again, and every packet the
+driver keeps handing it is dropped without its buffer being freed. With
+n_enq slightly negative the count climbs back to the queue size and the
+port drops everything at enqueue ("no free tx slots"); with n_enq far
+below zero the driver hands the dead queue every buffer in the pool,
+rx refill starves and the whole instance stops forwarding.
+
+Count the tail segments of each chained packet enqueued, so n_enq counts
+buffers as the frees do, and never let size - n_enq wrap. Bound each
+batch of 16 by the SQB flow-control count (oct_check_fc_nix), as the TM
+path already does, so the queue cannot be overfilled whatever the
+software count says.
+---
+ src/drivers/octeon/tx_node.c | 54 ++++++++++++++++++++++++------------
+ 1 file changed, 37 insertions(+), 17 deletions(-)
+
+diff --git a/src/drivers/octeon/tx_node.c b/src/drivers/octeon/tx_node.c
+index ebd6b156f..5dd260538 100644
+--- a/src/drivers/octeon/tx_node.c
++++ b/src/drivers/octeon/tx_node.c
+@@ -29,6 +29,9 @@ typedef struct
+   vlib_buffer_t *drop[VLIB_FRAME_SIZE];
+   u32 n_exd_mtu;
+   vlib_buffer_t *exd_mtu[VLIB_FRAME_SIZE];
++  /* buffers past the first of each chained packet enqueued: the NIC frees
++     each of them to the aura, so they count against the queue too */
++  u32 n_tail_segs;
+   u32 batch_alloc_not_ready;
+   u32 batch_alloc_issue_fail;
+   int max_pkt_len;
+@@ -247,6 +250,7 @@ oct_tx_enq1 (vlib_main_t *vm, oct_tx_ctx_t *ctx, vlib_buffer_t *b,
+ 	  break;
+ 	};
+       d.hdr_w0.sizem1 = n_dwords - 1;
++      ctx->n_tail_segs += n_tail_segs;
+     }
+ 
+   if (!simple && flags & VNET_BUFFER_F_OFFLOAD)
+@@ -446,6 +450,32 @@ oct_check_fc_nix (struct roc_nix_sq *sq, i32 *fc_cache, u16 pkts)
+   return 0;
+ }
+ 
++/* Enqueue up to n_left packets, 16 at a time, stopping at the first batch
++   the send queue has no room for. The room is read from the NIC's SQB
++   flow-control count, not from n_enq: n_enq is only as good as the
++   driver's own accounting, and a send queue overfilled past its SQBs
++   raises SQB_ALLOC_FAIL and LMT_ERR and is disabled for good. */
++static_always_inline u32
++oct_tx_enq_fc (vlib_main_t *vm, oct_tx_ctx_t *ctx, vnet_dev_tx_queue_t *txq,
++	       oct_txq_t *ctq, vlib_buffer_t **b, u32 n_left, int trace)
++{
++  u32 n = 0;
++
++  while (n_left)
++    {
++      u32 batch = clib_min (n_left, 16);
++
++      if (PREDICT_FALSE (!oct_check_fc_nix (&ctq->sq, &ctq->cached_pkts,
++					    batch)))
++	break;
++      n += oct_tx_enq16 (vm, ctx, txq, b, batch, trace);
++      b += batch;
++      n_left -= batch;
++    }
++
++  return n;
++}
++
+ static_always_inline u64
+ oct_add_sg_desc (union nix_send_sg_s *sg, int n_segs, vlib_buffer_t *seg1, vlib_buffer_t *seg2,
+ 		 vlib_buffer_t *seg3)
+@@ -942,26 +972,16 @@ VNET_DEV_NODE_FN (oct_tx_node)
+   n_enq = ctq->n_enq;
+   n_enq -= oct_batch_free (vm, &ctx, txq, ptd);
+ 
+-  if (PREDICT_FALSE (node->flags & VLIB_NODE_FLAG_TRACE))
+-    {
+-      for (n_left = clib_min (n_pkts, txq->size - n_enq), n = 0; n_left >= 16;
+-	   n_left -= 16, b += 16)
+-	n += oct_tx_enq16 (vm, &ctx, txq, b, 16, /* trace */ 1);
++  /* n_enq counts buffers and may stand above the queue size while chained
++     packets are in flight; never let the subtraction wrap */
++  n_left = n_enq < txq->size ? clib_min (n_pkts, txq->size - n_enq) : 0;
+ 
+-      if (n_left)
+-	n += oct_tx_enq16 (vm, &ctx, txq, b, n_left, /* trace */ 1);
+-    }
++  if (PREDICT_FALSE (node->flags & VLIB_NODE_FLAG_TRACE))
++    n = oct_tx_enq_fc (vm, &ctx, txq, ctq, b, n_left, /* trace */ 1);
+   else
+-    {
+-      for (n_left = clib_min (n_pkts, txq->size - n_enq), n = 0; n_left >= 16;
+-	   n_left -= 16, b += 16)
+-	n += oct_tx_enq16 (vm, &ctx, txq, b, 16, /* trace */ 0);
+-
+-      if (n_left)
+-	n += oct_tx_enq16 (vm, &ctx, txq, b, n_left, /* trace */ 0);
+-    }
++    n = oct_tx_enq_fc (vm, &ctx, txq, ctq, b, n_left, /* trace */ 0);
+ 
+-  ctq->n_enq = n_enq + n - ctx.n_drop - ctx.n_exd_mtu;
++  ctq->n_enq = n_enq + n - ctx.n_drop - ctx.n_exd_mtu + ctx.n_tail_segs;
+ 
+   if (n < n_pkts)
+     {

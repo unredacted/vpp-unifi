@@ -1,10 +1,20 @@
 name: VPP build
 
-# Builds UNMODIFIED upstream VPP for UniFi gateways and publishes each
-# build under its own release tag, `vpp-<ref>-<platform>-<distro>-<arch>-b<N>`,
-# or `vpp-<ref>-<commit:9>-<platform>-<distro>-<arch>-b<N>` for a pin that
+# Builds upstream VPP for UniFi gateways and publishes each build under its
+# own release tag, `vpp-<ref>-<platform>-<distro>-<arch>-b<N>`, or
+# `vpp-<ref>-<commit:9>-<platform>-<distro>-<arch>-b<N>` for a pin that
 # builds a commit on a release's stable branch (`branch` + `commit`; see
 # pins/efg-bullseye.toml).
+#
+# Upstream verbatim unless the pin names a hotfix patch set (`patches`,
+# a directory under patches/): those patches are applied on top of the
+# pinned commit with `git am`, and the tag carries `-hf<id>` after the
+# commit (`id`: the first 8 hex of the sha256 of the set's patch files,
+# in order), so a hotfix build is never taken for an upstream one and a
+# changed patch is a new build. The manifest and release notes list every
+# patch applied. Hotfixes are for testing a fix on our gateways before it
+# is upstreamed; the README's "Hotfix patches" says when one may be
+# carried and when it goes.
 #
 # N is this workflow's run number, handed to VPP as BUILD_NUMBER, VPP's own
 # hook for it (src/scripts/version): the packages are versioned
@@ -54,6 +64,7 @@ on:
     branches: [main]
     paths:
       - 'pins/**'
+      - 'patches/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
     inputs:
@@ -162,6 +173,7 @@ jobs:
             distro=$(get distro)
             arch=$(get arch)
             glibc_floor=$(get glibc_floor)
+            patches=$(get patches)
             [ -n "$ref" ] || { echo "::error::$pin has no ref"; exit 1; }
             [ -n "$distro" ] || { echo "::error::$pin has no distro"; exit 1; }
             [ -n "$glibc_floor" ] || { echo "::error::$pin has no glibc_floor"; exit 1; }
@@ -180,10 +192,27 @@ jobs:
             if [ -n "$branch" ]; then
               echo "$commit" | grep -Eq '^[0-9a-f]{40}$' \
                 || { echo "::error::$pin sets branch '$branch' but commit '$commit' is not a full 40-hex sha"; exit 1; }
-              base="vpp-${ref}-${commit:0:9}-${platform}-${distro}-${arch}"
+              src="${ref}-${commit:0:9}"
             else
-              base="vpp-${ref}-${platform}-${distro}-${arch}"
+              src="${ref}"
             fi
+
+            # A hotfix patch set: its files in order, hashed, mark the tag,
+            # so the build is told apart from upstream's and a changed
+            # patch builds anew. The set's name is a directory, nothing
+            # more: no path separators, no dot-dot.
+            patch_id=''
+            if [ -n "$patches" ]; then
+              echo "$patches" | grep -Eq '^[A-Za-z0-9._-]+$' && [ "$patches" != . ] && [ "$patches" != .. ] \
+                || { echo "::error::$pin: patches '$patches' is not a plain directory name"; exit 1; }
+              files=$(find "patches/$patches" -maxdepth 1 -type f -name '*.patch' 2>/dev/null | LC_ALL=C sort)
+              [ -n "$files" ] || { echo "::error::$pin names patch set '$patches' but patches/$patches holds no *.patch"; exit 1; }
+              patch_id=$(while IFS= read -r f; do cat "$f"; done <<<"$files" | sha256sum | cut -c1-8)
+              src="${src}-hf${patch_id}"
+              echo "  hotfix patch set $patches (hf$patch_id):"
+              sed 's/^/    /' <<<"$files"
+            fi
+            base="vpp-${src}-${platform}-${distro}-${arch}"
             tag="${base}-b${build_number}"
             echo "$pin -> $tag (gateway: $gateway)"
 
@@ -218,9 +247,11 @@ jobs:
                 --arg distro "$distro" --arg arch "$arch" \
                 --arg glibc_floor "$glibc_floor" --arg tag "$tag" \
                 --arg build_number "$build_number" \
+                --arg patches "$patches" --arg patch_id "$patch_id" \
                 '. + [{pin:$pin, ref:$ref, commit:$commit, branch:$branch, platform:$platform,
                        gateway:$gateway, distro:$distro, arch:$arch,
-                       glibc_floor:$glibc_floor, tag:$tag, build_number:$build_number}]' <<<"$entries")
+                       glibc_floor:$glibc_floor, tag:$tag, build_number:$build_number,
+                       patches:$patches, patch_id:$patch_id}]' <<<"$entries")
             fi
           done
 
@@ -229,7 +260,7 @@ jobs:
           jq . <<<"$entries"
 
   build:
-    name: Build VPP ${{ matrix.ref }}${{ matrix.branch != '' && format(' + {0}', matrix.branch) || '' }} (${{ matrix.platform }}, ${{ matrix.distro }}/${{ matrix.arch }})
+    name: Build VPP ${{ matrix.ref }}${{ matrix.branch != '' && format(' + {0}', matrix.branch) || '' }}${{ matrix.patch_id != '' && format(' + hotfix hf{0}', matrix.patch_id) || '' }} (${{ matrix.platform }}, ${{ matrix.distro }}/${{ matrix.arch }})
     needs: resolve
     if: needs.resolve.outputs.any_build == 'true'
     strategy:
@@ -341,10 +372,45 @@ jobs:
             exit 1
           fi
           echo "Building $resolved"
-          # Prove we ship upstream: no patches applied anywhere in this
-          # workflow. If that ever changes, this assertion must change
-          # with it, deliberately.
+          # The clone is upstream exactly. A pin's hotfix patches, if it
+          # names any, go on top in the next step, as commits, so what
+          # was patched stays visible in the tree's history.
           git status --porcelain | grep -q . && { echo "::error::working tree dirty after clone"; exit 1; } || true
+          echo "VPP_HEAD=$resolved" >> "$GITHUB_ENV"
+
+      # Only a pin with hotfix patches needs this repo's files.
+      - name: Check out this repo (the pin's hotfix patches)
+        if: matrix.patches != ''
+        uses: actions/checkout@v7
+        with:
+          path: vpp-unifi
+          sparse-checkout: patches
+
+      - name: Apply the pin's hotfix patches
+        if: matrix.patches != ''
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE/vpp-unifi/patches/${{ matrix.patches }}"
+          mapfile -t files < <(find "$dir" -maxdepth 1 -type f -name '*.patch' | LC_ALL=C sort)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no patches in $dir"; exit 1; }
+          # The id resolve put in the tag must be the id of what is
+          # applied here: the same files, read again.
+          id=$(cat "${files[@]}" | sha256sum | cut -c1-8)
+          [ "$id" = '${{ matrix.patch_id }}' ] \
+            || { echo "::error::patch set hashes to $id here but resolve tagged hf${{ matrix.patch_id }}"; exit 1; }
+          cd /vpp
+          # A fixed committer and the author's date as the commit date:
+          # the patched commits, and so VPP's `git describe` version, are
+          # the same on every build of this set.
+          git -c user.name='vpp-unifi' -c user.email='vpp-unifi@users.noreply.github.com' \
+            am --committer-date-is-author-date --no-3way "${files[@]}" \
+            || { git am --abort || true; echo "::error::patch set ${{ matrix.patches }} does not apply to $VPP_COMMIT"; exit 1; }
+          n=$(git rev-list --count "$VPP_COMMIT"..HEAD)
+          [ "$n" = "${#files[@]}" ] || { echo "::error::expected ${#files[@]} patched commits, found $n"; exit 1; }
+          git status --porcelain | grep -q . && { echo "::error::working tree dirty after git am"; exit 1; } || true
+          git log --format='%h %s' "$VPP_COMMIT"..HEAD
+          echo "VPP_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "Version: $(src/scripts/version)"
 
       - name: Install VPP build dependencies
         run: |
@@ -879,6 +945,20 @@ jobs:
       - name: Write manifest
         run: |
           set -euo pipefail
+          # The hotfix patches applied, if any: each file with its hash
+          # and subject, as applied in order. "none (upstream verbatim)"
+          # otherwise, as before.
+          patches='"none (upstream verbatim)"'
+          if [ -n '${{ matrix.patches }}' ]; then
+            patches='[]'
+            while IFS= read -r f; do
+              # The Subject header, unfolded, without its [PATCH] tag.
+              subject=$(awk '/^Subject: /{s=$0; while ((getline l) > 0 && l ~ /^[ \t]/) s=s l; print s; exit}' "$f" \
+                | sed -e 's/^Subject: //' -e 's/^\[PATCH[^]]*\] //')
+              patches=$(jq -c --arg file "$(basename "$f")" --arg sha256 "$(sha256sum "$f" | cut -d' ' -f1)" \
+                --arg subject "$subject" '. + [{file:$file, sha256:$sha256, subject:$subject}]' <<<"$patches")
+            done < <(find "$GITHUB_WORKSPACE/vpp-unifi/patches/${{ matrix.patches }}" -maxdepth 1 -type f -name '*.patch' | LC_ALL=C sort)
+          fi
           cd /out
           jq -n \
             --arg ref '${{ matrix.ref }}' \
@@ -894,11 +974,16 @@ jobs:
             --arg tag '${{ matrix.tag }}' \
             --arg build_number '${{ matrix.build_number }}' \
             --arg version "$(dpkg-deb -f "$(find debs -name 'vpp_*.deb' -print -quit)" Version)" \
+            --argjson patches "$patches" \
+            --arg patch_set '${{ matrix.patches }}' \
+            --arg patch_id '${{ matrix.patch_id }}' \
+            --arg head "$VPP_HEAD" \
             '{vpp_ref:$ref, vpp_branch:$branch, vpp_commit:$commit, platform:$platform, gateway:$gateway,
               distro:$distro, arch:$arch, octeon_pmd:$pmd,
               release_tag:$tag, build_number:$build_number, package_version:$version,
-              patches:"none (upstream verbatim)",
-              packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer; and the vpp .deb preinst no longer runs start-stop-daemon --stop --exec /usr/bin/vpp, which stopped any running VPP on every install and upgrade, so a new VPP can be installed while the old one forwards (it keeps its loaded image until restarted)",
+              patches:$patches}
+              + (if $patch_set == "" then {} else {patch_set:$patch_set, patch_set_id:("hf" + $patch_id), patched_head:$head} end)
+              + {packaging:"etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer; and the vpp .deb preinst no longer runs start-stop-daemon --stop --exec /usr/bin/vpp, which stopped any running VPP on every install and upgrade, so a new VPP can be installed while the old one forwards (it keeps its loaded image until restarted)",
               built_by:$built_by, workflow_run:$run}' > manifest.json
           # Flat names: `gh release create` uploads these as flat
           # assets, so a `debs/` prefix would make `sha256sum -c`
@@ -1333,11 +1418,24 @@ jobs:
           commit=$(jq -r '.vpp_commit' manifest.json)
           pmd=$(jq -r '.octeon_pmd' manifest.json)
           tag='${{ matrix.tag }}'
+          upstream="VPP \`${{ matrix.ref }}\`${{ matrix.branch != '' && format(' plus its fixes on \`{0}\`', matrix.branch) || '' }} (\`$commit\`)"
+          hf=$(jq -r 'if (.patches | type) == "array" then .patch_set_id else "" end' manifest.json)
+          if [ -n "$hf" ]; then
+            intro="**Hotfix build \`$hf\`:** upstream $upstream with the patches below applied on top, built for Debian ${{ matrix.distro }} ${{ matrix.arch }} — the combination UniFi OS on the \`${{ matrix.gateway }}\` can install. It is not upstream VPP: run it on a lab gateway before a production one."
+            applied="Hotfix patches: $(jq -r '.patches | length' manifest.json) (set \`$(jq -r '.patch_set' manifest.json)\`)"
+            plist=$(printf '%s\n' "" "**Hotfix patches**, applied in order on \`$commit\` (patched head \`$(jq -r '.patched_head' manifest.json)\`):" "" \
+              "$(jq -r '.patches[] | "- `\(.file)` (sha256 `\(.sha256[0:16])`): \(.subject)"' manifest.json)" "" \
+              "Each is meant for upstream; the next build without it is upstream verbatim again." "")
+          else
+            intro="Unmodified upstream $upstream, built for Debian ${{ matrix.distro }} ${{ matrix.arch }} — the combination UniFi OS on the \`${{ matrix.gateway }}\` can install."
+            applied="No patches applied."
+            plist=''
+          fi
           notes=$(printf '%s\n' \
-            "Unmodified upstream VPP \`${{ matrix.ref }}\`${{ matrix.branch != '' && format(' plus its fixes on \`{0}\`', matrix.branch) || '' }} (\`$commit\`), built for Debian ${{ matrix.distro }} ${{ matrix.arch }} — the combination UniFi OS on the \`${{ matrix.gateway }}\` can install." \
+            "$intro" \
             "" \
-            "Variant: \`${{ matrix.platform }}\` · Octeon PMD: \`$pmd\` · No patches applied." \
-            "" \
+            "Variant: \`${{ matrix.platform }}\` · Octeon PMD: \`$pmd\` · $applied" \
+            "$plist" \
             "Build ${{ matrix.build_number }}: package version \`$(jq -r '.package_version' manifest.json)\`. Each build of a VPP source is its own release with its own package version; none is ever replaced." \
             "" \
             "**Three packaging deviations** (the only ones, all removals from the \`vpp\` .deb):" \
@@ -1354,7 +1452,7 @@ jobs:
             "" \
             "Install order and operational guidance: this repo's README.")
           branch='${{ matrix.branch }}'
-          title="VPP ${{ matrix.ref }}${branch:+ + ${branch}@${commit:0:9}} (${{ matrix.platform }}, ${{ matrix.distro }}/${{ matrix.arch }}) build ${{ matrix.build_number }}"
+          title="VPP ${{ matrix.ref }}${branch:+ + ${branch}@${commit:0:9}}${hf:+ + hotfix ${hf}} (${{ matrix.platform }}, ${{ matrix.distro }}/${{ matrix.arch }}) build ${{ matrix.build_number }}"
           # Flat asset names, matching SHA256SUMS — see the manifest
           # step's note on why that matters after a download.
           #

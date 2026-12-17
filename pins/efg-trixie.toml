@@ -16,8 +16,9 @@
 #
 # Everything about the hardware, the octeon9 platform and why the
 # native octeon driver is the only datapath that works on the CN9670
-# is in pins/efg-bullseye.toml and applies unchanged. Keep `ref`, `branch`, `commit`
-# and `platform` in step with that file: PacketFrame's vpp-offload checks
+# is in pins/efg-bullseye.toml and applies unchanged, as does the hotfix
+# patch set's record. Keep `ref`, `branch`, `commit`, `platform` and
+# `patches` in step with that file: PacketFrame's vpp-offload checks
 # VPP's API message CRCs at attach, so both builds must come from the
 # same VPP source for one PacketFrame build to drive either.
 # .github/workflows/pins.yml fails a PR where they differ.
@@ -38,3 +39,6 @@ ref = "v26.10"
 branch = "stable/2610"
 commit = "69027bb0929940ae153b3267b9c5c195c0c5a543"
 platform = "octeon9"
+
+# Hotfix patches on top of `commit`: see pins/efg-bullseye.toml.
+patches = "v26.10-69027bb09"
