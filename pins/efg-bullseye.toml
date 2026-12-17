@@ -158,6 +158,13 @@ ref = "v26.10"
 # strict pin: the workflow fails if the tag resolves elsewhere (upstream
 # retag).
 #
+# 69027bb09 = v26.10 + 27 (stable/2610). The three since 18220f248:
+# dispatch-trace no longer crashes on a multi-worker handoff (ee2745cd3,
+# only with dispatch tracing on); snort consumes its enqueue event before
+# clearing interrupt_pending (367623861); IKEv2 rejects an SA proposal of
+# inconsistent length (69027bb09). None touches the octeon driver and no
+# .api file changed, so no API CRC moves.
+#
 # 18220f248 = v26.10 + 24 (stable/2610, 2026-11-25). The eight since
 # the previous pin (b4caea981): FIB swaps in the paths of a source new
 # to an entry (2ac83b35d); ethernet no longer asserts on a midchain
@@ -202,8 +209,9 @@ platform = "octeon9"
 # step with pins/efg-trixie.toml (pins.yml checks), and name a set for the
 # source it applies to: a bump of `commit` re-checks every patch.
 #
-# v26.10-18220f248: the octeon driver's non-TM send path bounds a send
-# queue only by its own count, n_enq, which every chained packet sent
+# v26.10-69027bb09 (first carried on 18220f248; the three commits
+# between touch no octeon code, and it applies unchanged): the octeon
+# driver's non-TM send path bounds a send queue only by its own count, n_enq, which every chained packet sent
 # drives one lower per extra segment. Below zero it bounds nothing, a burst
 # overfills the queue past its SQBs, and the NIX disables it
 # (NIX_SQINT_SQB_ALLOC_FAIL + LMT_ERR errcode 6, lmt_dis): two outages on
@@ -212,4 +220,4 @@ platform = "octeon9"
 # segments and bounds each batch by the SQB flow-control count, as the
 # TM path already does. Unchanged on upstream master as of 2026-12-16;
 # to be upstreamed once a gateway has run it.
-patches = "v26.10-18220f248"
+patches = "v26.10-69027bb09"

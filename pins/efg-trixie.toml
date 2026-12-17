@@ -41,4 +41,4 @@ commit = "69027bb0929940ae153b3267b9c5c195c0c5a543"
 platform = "octeon9"
 
 # Hotfix patches on top of `commit`: see pins/efg-bullseye.toml.
-patches = "v26.10-18220f248"
+patches = "v26.10-69027bb09"

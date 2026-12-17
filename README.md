@@ -135,7 +135,7 @@ A patch is carried here only when all of these hold:
   installing it is the consumer's choice, as always);
 - it is sent upstream once a gateway has run it, and dropped from the
   set when the pin moves to a commit that carries it. A set is named for
-  the source it applies to (`v26.10-18220f248`), so a bump of `commit`
+  the source it applies to (`v26.10-69027bb09`), so a bump of `commit`
   means a new set: every patch is looked at again, and one upstream now
   has is not ported.
 
@@ -143,7 +143,7 @@ A patch is carried here only when all of these hold:
 applies to the commit it pins, and that the pins for one gateway name
 the same set.
 
-Current set (`v26.10-18220f248`, both EFG pins):
+Current set (`v26.10-69027bb09`, both EFG pins):
 
 | Patch | Fixes | Upstream |
 |---|---|---|
