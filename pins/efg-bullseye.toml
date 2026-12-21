@@ -185,7 +185,7 @@ ref = "v26.10"
 # (380bd0d1f), and the mss_clamp TCP header checks (before the branch
 # point).
 branch = "stable/2610"
-commit = "69027bb0929940ae153b3267b9c5c195c0c5a543"
+commit = "de40ce43060fe6d4f05c43340b98b6d2e2e7c6da"
 
 # Build variant. Changing this produces a separately-tagged artifact;
 # variants coexist on the release page.
