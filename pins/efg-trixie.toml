@@ -37,7 +37,7 @@ glibc_floor = "2.41"
 [vpp]
 ref = "v26.10"
 branch = "stable/2610"
-commit = "69027bb0929940ae153b3267b9c5c195c0c5a543"
+commit = "b28c704e8a02fcdc065820aa035d2aa7da43e8ad"
 platform = "octeon9"
 
 # Hotfix patches on top of `commit`: see pins/efg-bullseye.toml.
